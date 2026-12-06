@@ -1,7 +1,12 @@
 name: Copy upstream release
 
-# Mirrors releases from the original repo into this fork:
+# Mirrors releases from the original repo into this repo:
 # same tag, same title, same notes, same asset files.
+#
+# Works in any fork as-is: with source_repo blank it detects the
+# fork's parent repo automatically. In a clone/copy (not a fork)
+# there is no parent to detect, so set the source_repo default
+# below to the original repo, or type it in on each manual run.
 #
 # Manual run: Actions tab -> "Copy upstream release" -> Run workflow
 #   tag blank  = latest upstream release
@@ -24,9 +29,9 @@ on:
         default: ""
         type: string
       source_repo:
-        description: "Original repo (owner/name)"
+        description: "Original repo owner/name (blank = this fork's parent)"
         required: false
-        default: "Dyrox/6rr-port-release"
+        default: ""
         type: string
       overwrite:
         description: "Re-upload assets even if the release already exists here"
@@ -61,7 +66,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          SRC="${SOURCE_INPUT:-Dyrox/6rr-port-release}"
+          SRC="${SOURCE_INPUT:-}"
+          if [ -z "$SRC" ]; then
+            # Fork: copy from the parent repo automatically.
+            SRC="$(gh api "repos/$DEST_REPO" \
+              --jq '.parent.full_name // empty')"
+          fi
+          if [ -z "$SRC" ]; then
+            echo "FAIL: could not detect an original repo."
+            echo "This repo is not a fork, so set the source_repo input"
+            echo "(or its default in the workflow file) to owner/name"
+            echo "of the repo whose releases you want to copy."
+            exit 1
+          fi
           TAG="${TAG_INPUT:-}"
           OVERWRITE="${OVERWRITE_INPUT:-false}"
           # Scheduled runs copy everything that is missing, so a release
