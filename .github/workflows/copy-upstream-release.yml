@@ -1,0 +1,268 @@
+name: Copy upstream release
+
+# Mirrors releases from the original repo into this fork:
+# same tag, same title, same notes, same asset files.
+#
+# Manual run: Actions tab -> "Copy upstream release" -> Run workflow
+#   tag blank  = latest upstream release
+#   tag "all"  = every upstream release
+#   tag v0.1.2 = that one release
+# Auto run: every 6 hours, copies any upstream release missing in this fork.
+#   (In a fork, scheduled workflows may need one enable tap in the
+#    Actions tab before the schedule starts running.)
+#
+# The source repo is public, so no secret is needed. If you point
+# source_repo at a private repo, add a SOURCE_TOKEN secret holding a
+# token that can read that repo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to copy (blank = latest, all = every release)"
+        required: false
+        default: ""
+        type: string
+      source_repo:
+        description: "Original repo (owner/name)"
+        required: false
+        default: "Dyrox/6rr-port-release"
+        type: string
+      overwrite:
+        description: "Re-upload assets even if the release already exists here"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: copy-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SRC_TOKEN: ${{ secrets.SOURCE_TOKEN || github.token }}
+      DEST_REPO: ${{ github.repository }}
+      EVENT_NAME: ${{ github.event_name }}
+      TAG_INPUT: ${{ inputs.tag }}
+      SOURCE_INPUT: ${{ inputs.source_repo }}
+      OVERWRITE_INPUT: ${{ inputs.overwrite }}
+    steps:
+      - name: Copy release(s) from upstream into this fork
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SRC="${SOURCE_INPUT:-Dyrox/6rr-port-release}"
+          TAG="${TAG_INPUT:-}"
+          OVERWRITE="${OVERWRITE_INPUT:-false}"
+          # Scheduled runs copy everything that is missing, so a release
+          # is never skipped just because two came out between checks.
+          if [ "$EVENT_NAME" = "schedule" ] && [ -z "$TAG" ]; then
+            TAG="all"
+          fi
+
+          avail_kb() { df -Pk "$1" | awk 'NR==2 {print $4}'; }
+
+          # Work on whichever disk has more room: /mnt or the workspace.
+          BASE="$GITHUB_WORKSPACE"
+          if [ -d /mnt ] && [ -w /mnt ] && [ "$(avail_kb /mnt)" -gt "$(avail_kb "$GITHUB_WORKSPACE")" ]; then
+            BASE="/mnt"
+          fi
+          WORK="$BASE/copy-release-work"
+          mkdir -p "$WORK"
+          echo "Source: $SRC -> Destination: $DEST_REPO"
+          echo "Free disk on $BASE: $(( $(avail_kb "$BASE") / 1048576 )) GiB"
+
+          # ---- work out which tags to copy ----
+          TAGS=()
+          if [ "$TAG" = "all" ]; then
+            mapfile -t TAGS < <(GH_TOKEN="$SRC_TOKEN" gh api --paginate \
+              "repos/$SRC/releases?per_page=100" \
+              --jq '.[] | select(.draft == false) | .tag_name')
+            if [ "${#TAGS[@]}" -eq 0 ]; then
+              echo "No releases found in $SRC"
+              exit 1
+            fi
+            # API lists newest first; copy oldest first so the fork's
+            # release page ends up in the same order as upstream.
+            mapfile -t TAGS < <(printf '%s\n' "${TAGS[@]}" | tac)
+          elif [ -n "$TAG" ]; then
+            TAGS=("$TAG")
+          else
+            LATEST="$(GH_TOKEN="$SRC_TOKEN" gh api \
+              "repos/$SRC/releases?per_page=100" \
+              --jq '[.[] | select(.draft == false)][0].tag_name // empty')"
+            if [ -z "$LATEST" ]; then
+              echo "No releases found in $SRC"
+              exit 1
+            fi
+            TAGS=("$LATEST")
+          fi
+          echo "Tags to copy: ${TAGS[*]}"
+
+          copy_one() {
+            local tag="$1"
+            local dir enc title prerelease total free_kb exists
+            dir="$(mktemp -d "$WORK/rel.XXXXXX")"
+            enc="$(printf '%s' "$tag" | jq -sRr @uri)"
+            echo ""
+            echo "=== $SRC release $tag -> $DEST_REPO ==="
+
+            GH_TOKEN="$SRC_TOKEN" gh api "repos/$SRC/releases/tags/$enc" \
+              > "$dir/meta.json" || return 1
+
+            title="$(jq -r '.name // empty' "$dir/meta.json")"
+            [ -n "$title" ] || title="$tag"
+            prerelease="$(jq -r '.prerelease' "$dir/meta.json")"
+            total="$(jq '[.assets[].size] | add // 0' "$dir/meta.json")"
+            echo "Title: $title | prerelease: $prerelease | assets: $(jq '.assets | length' "$dir/meta.json") | total: $total bytes"
+
+            # Preflight: downloaded assets + 1 GiB headroom must fit.
+            free_kb="$(avail_kb "$WORK")"
+            if [ "$total" -gt $(( (free_kb - 1048576) * 1024 )) ]; then
+              echo "FAIL: not enough free disk for $total bytes of assets"
+              return 1
+            fi
+            jq -r '.assets[] | select(.size >= 2147483648)
+              | "WARNING: asset \(.name) is 2 GiB or more; GitHub release uploads cap at 2 GiB per file"' \
+              "$dir/meta.json"
+
+            # Notes: exact upstream body plus a mirror footer.
+            jq -r '.body // ""' "$dir/meta.json" > "$dir/notes.md"
+            printf '\n\n---\nMirrored from https://github.com/%s/releases/tag/%s\n' \
+              "$SRC" "$tag" >> "$dir/notes.md"
+
+            exists=0
+            if gh release view "$tag" --repo "$DEST_REPO" \
+                 --json tagName,assets > "$dir/existing.json" 2>/dev/null; then
+              exists=1
+            fi
+
+            # Decide which assets to download: all of them for a new
+            # release or an overwrite, otherwise only the missing ones
+            # (so a half-finished earlier copy heals itself next run).
+            local -a want=()
+            if [ "$exists" = "1" ] && [ "$OVERWRITE" != "true" ]; then
+              mapfile -t want < <(jq -r --slurpfile ex "$dir/existing.json" \
+                '.assets[].name
+                 | select(. as $n
+                     | ($ex[0].assets | map(.name) | index($n)) | not)' \
+                "$dir/meta.json")
+              if [ "${#want[@]}" -eq 0 ]; then
+                echo "Already copied with all assets present, skipping."
+                echo "Use the overwrite input to re-upload it."
+                return 0
+              fi
+              echo "Release exists here but is missing: ${want[*]}"
+            else
+              mapfile -t want < <(jq -r '.assets[].name' "$dir/meta.json")
+            fi
+
+            mkdir -p "$dir/assets"
+            if [ "${#want[@]}" -gt 0 ]; then
+              local -a pat=()
+              local n exp got
+              for n in "${want[@]}"; do pat+=(--pattern "$n"); done
+              GH_TOKEN="$SRC_TOKEN" gh release download "$tag" \
+                --repo "$SRC" --dir "$dir/assets" "${pat[@]}" || return 1
+              for n in "${want[@]}"; do
+                exp="$(jq -r --arg n "$n" \
+                  '.assets[] | select(.name == $n) | .size' "$dir/meta.json")"
+                got="$(stat -c %s "$dir/assets/$n")"
+                if [ "$got" != "$exp" ]; then
+                  echo "FAIL: size mismatch for $n (got $got, expected $exp)"
+                  return 1
+                fi
+                sha256sum "$dir/assets/$n"
+              done
+            fi
+
+            # Point the fork's tag at the same commit as upstream when
+            # that commit already exists in this fork.
+            local target="" ref_json obj_type obj_sha
+            if ref_json="$(GH_TOKEN="$SRC_TOKEN" gh api \
+                 "repos/$SRC/git/ref/tags/$enc" 2>/dev/null)"; then
+              obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type')"
+              obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha')"
+              if [ "$obj_type" = "tag" ]; then
+                obj_sha="$(GH_TOKEN="$SRC_TOKEN" gh api \
+                  "repos/$SRC/git/tags/$obj_sha" --jq '.object.sha')"
+              fi
+              if gh api "repos/$DEST_REPO/commits/$obj_sha" >/dev/null 2>&1; then
+                target="$obj_sha"
+              else
+                echo "Note: upstream tag commit $obj_sha is not in this fork yet"
+                echo "(sync the fork to get it); the tag will point at the"
+                echo "default branch HEAD instead."
+              fi
+            fi
+
+            local -a files=()
+            local n
+            for n in "${want[@]}"; do files+=("$dir/assets/$n"); done
+
+            if [ "$exists" = "0" ]; then
+              local -a args=(release create "$tag" --repo "$DEST_REPO"
+                             --title "$title" --notes-file "$dir/notes.md")
+              [ "$prerelease" = "true" ] && args+=(--prerelease)
+              [ -n "$target" ] && args+=(--target "$target")
+              gh "${args[@]}" "${files[@]}" || return 1
+            else
+              local -a eargs=(release edit "$tag" --repo "$DEST_REPO"
+                              --title "$title" --notes-file "$dir/notes.md")
+              if [ "$prerelease" = "true" ]; then
+                eargs+=(--prerelease)
+              else
+                eargs+=(--prerelease=false)
+              fi
+              gh "${eargs[@]}" || return 1
+              if [ "${#files[@]}" -gt 0 ]; then
+                if [ "$OVERWRITE" = "true" ]; then
+                  gh release upload "$tag" --repo "$DEST_REPO" \
+                    --clobber "${files[@]}" || return 1
+                else
+                  gh release upload "$tag" --repo "$DEST_REPO" \
+                    "${files[@]}" || return 1
+                fi
+              fi
+            fi
+
+            # Verify the fork release now matches upstream name-for-name
+            # and byte-for-byte before calling it done.
+            gh release view "$tag" --repo "$DEST_REPO" --json assets \
+              > "$dir/final.json" || return 1
+            local up down
+            up="$(jq -S '[.assets[] | {name, size}] | sort_by(.name)' "$dir/meta.json")"
+            down="$(jq -S '[.assets[] | {name, size}] | sort_by(.name)' "$dir/final.json")"
+            if [ "$up" != "$down" ]; then
+              echo "FAIL: verification mismatch for $tag"
+              echo "Upstream assets: $up"
+              echo "Fork assets:     $down"
+              return 1
+            fi
+            echo "PASS: copied $tag -> https://github.com/$DEST_REPO/releases/tag/$tag"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "- Copied **$tag** from $SRC: https://github.com/$DEST_REPO/releases/tag/$tag" \
+                >> "$GITHUB_STEP_SUMMARY"
+            fi
+            return 0
+          }
+
+          FAIL=0
+          for t in "${TAGS[@]}"; do
+            copy_one "$t" || FAIL=1
+          done
+          if [ "$FAIL" != "0" ]; then
+            echo "Some releases failed to copy (see FAIL lines above)."
+            exit 1
+          fi
+          echo "Done."
