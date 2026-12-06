@@ -6,7 +6,12 @@ name: Copy upstream release
 # Works in any fork as-is: with source_repo blank it detects the
 # fork's parent repo automatically. In a clone/copy (not a fork)
 # there is no parent to detect, so set the source_repo default
-# below to the original repo, or type it in on each manual run.
+# below to the original repo, or paste it in on each manual run.
+# source_repo accepts a full link or owner/name, e.g.
+#   https://github.com/Dyrox/6rr-port-release
+#   https://github.com/Dyrox/6rr-port-release/releases/tag/v0.1.2
+#   Dyrox/6rr-port-release
+# A release link also fills in the tag when the tag input is blank.
 #
 # Manual run: Actions tab -> "Copy upstream release" -> Run workflow
 #   tag blank  = latest upstream release
@@ -29,7 +34,7 @@ on:
         default: ""
         type: string
       source_repo:
-        description: "Original repo owner/name (blank = this fork's parent)"
+        description: "Original repo link or owner/name (blank = this fork's parent)"
         required: false
         default: ""
         type: string
@@ -66,7 +71,59 @@ jobs:
         run: |
           set -euo pipefail
 
-          SRC="${SOURCE_INPUT:-}"
+          TAG="${TAG_INPUT:-}"
+
+          # source_repo can be pasted as a full GitHub link, a release
+          # link, an SSH clone address, or plain owner/name. Normalise
+          # it down to owner/name; a release link also gives the tag.
+          SRC_RAW="$(printf '%s' "${SOURCE_INPUT:-}" | tr -d '[:space:]')"
+          SRC=""
+          if [ -n "$SRC_RAW" ]; then
+            s="$SRC_RAW"
+            s="${s%%\?*}"          # drop ?query
+            s="${s%%#*}"           # drop #fragment
+            case "$s" in
+              *://*)
+                host="${s#*://}"; host="${host%%/*}"
+                host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+                case "$host" in
+                  github.com|www.github.com|git@github.com) s="${s#*://*/}" ;;
+                  *)
+                    echo "FAIL: source_repo link is not a github.com link: $SRC_RAW"
+                    exit 1 ;;
+                esac ;;
+              git@github.com:*) s="${s#git@github.com:}" ;;
+              github.com/*)     s="${s#github.com/}" ;;
+              www.github.com/*) s="${s#www.github.com/}" ;;
+              *:*)
+                echo "FAIL: could not read source_repo: $SRC_RAW"
+                echo "Paste a repo link like https://github.com/owner/repo"
+                echo "or plain owner/name."
+                exit 1 ;;
+            esac
+            s="${s%/}"
+            # Release link: .../owner/repo/releases/tag/<tag>
+            case "$s" in
+              */releases/tag/*)
+                if [ -z "$TAG" ] && [ "$EVENT_NAME" != "schedule" ]; then
+                  TAG="${s#*/releases/tag/}"
+                  TAG="${TAG%/}"
+                fi ;;
+            esac
+            owner="${s%%/*}"
+            rest="${s#*/}"
+            repo="${rest%%/*}"
+            repo="${repo%.git}"
+            if [ "$owner" = "$s" ] || [ -z "$owner" ] || [ -z "$repo" ] \
+               || ! printf '%s' "$owner" | grep -Eq '^[A-Za-z0-9_.-]+$' \
+               || ! printf '%s' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+$'; then
+              echo "FAIL: could not read source_repo: $SRC_RAW"
+              echo "Paste a repo link like https://github.com/owner/repo"
+              echo "or plain owner/name."
+              exit 1
+            fi
+            SRC="$owner/$repo"
+          fi
           if [ -z "$SRC" ]; then
             # Fork: copy from the parent repo automatically.
             SRC="$(gh api "repos/$DEST_REPO" \
@@ -74,12 +131,12 @@ jobs:
           fi
           if [ -z "$SRC" ]; then
             echo "FAIL: could not detect an original repo."
-            echo "This repo is not a fork, so set the source_repo input"
-            echo "(or its default in the workflow file) to owner/name"
-            echo "of the repo whose releases you want to copy."
+            echo "This repo is not a fork, so paste the original repo"
+            echo "link into the source_repo input (or set its default"
+            echo "in the workflow file), e.g."
+            echo "https://github.com/owner/repo"
             exit 1
           fi
-          TAG="${TAG_INPUT:-}"
           OVERWRITE="${OVERWRITE_INPUT:-false}"
           # Scheduled runs copy everything that is missing, so a release
           # is never skipped just because two came out between checks.
